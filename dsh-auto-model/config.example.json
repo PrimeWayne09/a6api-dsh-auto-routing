@@ -1,0 +1,19 @@
+{
+  "provider": "a6api",
+  "autoModelId": "auto",
+  "displayName": "自动选择",
+  "initialModel": "deepseek-v4.1-flash",
+  "defaultEffort": "high",
+  "models": [
+    { "id": "deepseek-v4.1-flash", "name": "DeepSeek v4.1 Flash" },
+    { "id": "deepseek-v4.1-flash-1017", "name": "DeepSeek v4.1 Flash 1017" }
+  ],
+  "reportPath": "REPLACE_WITH_ABSOLUTE_PATH_TO/a6api-key-ops/state/routing-guard-latest.json",
+  "tokenId": 123456,
+  "maxReportAgeMs": 2700000,
+  "evaluationIntervalMs": 20000,
+  "challengerStreak": 3,
+  "challengerMargin": 1.5,
+  "depthBonusPerChannel": 0.5,
+  "advanceChallengerOnlyWhileAutoActive": true
+}

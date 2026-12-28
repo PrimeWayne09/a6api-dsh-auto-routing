@@ -1,0 +1,25 @@
+{
+  "name": "a6api-dsh-auto-routing",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Budget-first A6API channel operations plus a DeepSeek Harness plugin for dynamic, gate-qualified auto model selection.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test a6api-key-ops/test/*.test.mjs dsh-auto-model/test/*.test.mjs",
+    "test:a6": "node --test a6api-key-ops/test/*.test.mjs",
+    "test:dsh": "node --test dsh-auto-model/test/*.test.mjs",
+    "check": "node --check dsh-auto-model/index.js && node --check dsh-auto-model/client.js && node --check dsh-auto-model/src/selector.mjs && node --check dsh-auto-model/bin/auto-model.mjs && node --check a6api-key-ops/bin/a6ops.mjs && node --check a6api-key-ops/src/budget-guard.mjs && node --check a6api-key-ops/src/upstream.mjs"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "a6api",
+    "llm-routing",
+    "model-selection",
+    "lm-evaluation-harness"
+  ]
+}

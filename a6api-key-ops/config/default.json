@@ -1,0 +1,166 @@
+{
+  "schema": 1,
+  "baseUrl": "https://gateway.example.invalid",
+  "timezone": "Asia/Shanghai",
+  "budget": {
+    "targetCostPer100mCny": 1.0,
+    "maxCostPer100mCny": 1.5,
+    "probeDailyCapCny": 1.0,
+    "rollingDays": 7
+  },
+  "usageProfile": {
+    "outputShare": 0.0073,
+    "cacheHitShare": 0,
+    "source": "示例预测假设：按编程/工具调用负载，输出占总 tokens 0.73%、缓存命中按 0 计。请用自己的账单或实测数据校准；这不是实时账单。",
+    "scenarios": [
+      {
+        "id": "chat_stress",
+        "label": "聊天压力情景：20% 输出",
+        "outputShare": 0.2,
+        "cacheHitShare": 0
+      }
+    ]
+  },
+  "market": {
+    "pageSize": 100,
+    "coverageMin": 0.98,
+    "min24hSuccessRaw": 9000,
+    "min7dSuccessRaw": 9000
+  },
+  "reference": {
+    "channelId": 9001,
+    "model": "claude-sonnet-5-6",
+    "label": "示例参照模型：允许超预算，仅作行为质量尺；请替换为你账户可见的参照模型"
+  },
+  "screening": {
+    "maxChallengers": 5,
+    "maxPerModel": 2,
+    "maxPerChannel": 1
+  },
+  "probes": {
+    "maxRequestsPerMinute": 4,
+    "rateWindowMs": 60000,
+    "requestTimeoutMs": 180000,
+    "maxRateLimitRetries": 1,
+    "rateLimitCooldownMs": 65000,
+    "maxTransientRetries": 3,
+    "transientRetryBaseDelayMs": 2000,
+    "transientRetryMaxDelayMs": 15000,
+    "contextProbeTokens": 32000
+  },
+  "upstreamBenchmark": {
+    "framework": "EleutherAI/lm-evaluation-harness",
+    "expectedVersion": "0.4.13",
+    "python": ".runtime/venv/Scripts/python.exe",
+    "hfEndpoint": "https://hf-mirror.com",
+    "numConcurrent": 3,
+    "maxCandidates": 5,
+    "tasks": [
+      {
+        "id": "mmlu_pro_computer_science",
+        "label": "MMLU-Pro · Computer Science",
+        "limit": 8,
+        "metric": "exact_match,custom-extract"
+      },
+      {
+        "id": "mmlu_pro_math",
+        "label": "MMLU-Pro · Math",
+        "limit": 8,
+        "metric": "exact_match,custom-extract"
+      },
+      {
+        "id": "ifeval",
+        "label": "IFEval · Prompt-level strict",
+        "limit": 8,
+        "metric": "prompt_level_strict_acc,none"
+      }
+    ],
+    "smoke": {
+      "channelId": 9002,
+      "model": "deepseek-v4.1-flash-1017",
+      "taskIds": ["mmlu_pro_computer_science"],
+      "limit": 1
+    }
+  },
+  "routeAutomation": {
+    "enabled": true,
+    "apply": false,
+    "maxChallengers": 3,
+    "targets": [
+      {
+        "tokenId": 123456,
+        "model": "deepseek-v4.1-flash-1214",
+        "fallbackToSmartRouting": false
+      }
+    ]
+  },
+  "qualityGate": {
+    "version": "example-quality-v1",
+    "certificateTtlHours": 72,
+    "refreshBeforeHours": 48,
+    "minCertifiedSuppliers": 2,
+    "maxJobsPerRun": 6,
+    "maxJobStartsPerRun": 8,
+    "priorityModels": [
+      "deepseek-v4.1-flash-1017",
+      "deepseek-v4.1-flash",
+      "deepseek-v4.1-flash-1214"
+    ],
+    "tasks": [
+      {
+        "id": "mmlu_pro_computer_science",
+        "label": "MMLU-Pro · Computer Science（官方完整 test split）",
+        "metric": "exact_match,custom-extract",
+        "expectedSamples": 410,
+        "taskVersion": 3.1
+      },
+      {
+        "id": "mmlu_pro_math",
+        "label": "MMLU-Pro · Math（官方完整 test split）",
+        "metric": "exact_match,custom-extract",
+        "expectedSamples": 1351,
+        "taskVersion": 3.1
+      },
+      {
+        "id": "ifeval",
+        "label": "IFEval · prompt-level strict（官方完整 541 题）",
+        "metric": "prompt_level_strict_acc,none",
+        "expectedSamples": 541,
+        "taskVersion": 4
+      }
+    ],
+    "thresholds": {
+      "mmlu_pro_computer_science": 0.7,
+      "mmlu_pro_math": 0.7,
+      "ifeval": 0.7
+    },
+    "thresholdPolicy": {
+      "version": "solid-competence-floor-70-2026.12.28",
+      "setBy": "示例预注册门槛：在运行完整评测前固定，供使用者按自己的质量与成本偏好调整。",
+      "basis": "三项示例门槛均取 70%：这是筛选下限，不是排名或模型智商声称。MMLU-Pro 与 IFEval 必须使用官方完整 split 分别实测，不能用宣传值替代；IFEval 使用最严的 prompt-level strict 口径。未达任一项即不得进入质量强制池。",
+      "changeRule": "门槛应在完整认证前固定；不要为了通过而倒改门槛。调整时请升 version 并记录公开理由，已发证书按当时版本审核。"
+    },
+    "note": "示例质量地板：三项官方指标均 ≥0.70。每日付费探针预算由 budget.probeDailyCapCny 限制；maxJobsPerRun 控制单轮认证成本。质量闸只记录证书证据，不直接写路由。"
+  },
+  "routingGuard": {
+    "enabled": true,
+    "maxChannelsPerPool": 5,
+    "fallbackEnabled": false,
+    "sortStrategy": "user_priority_desc",
+    "qualifyBy": "budget-then-certified-quality",
+    "channelQuality": {
+      "minSuccess24hRaw": 9800,
+      "minSuccess7dRaw": 9700,
+      "maxAvgTtftMs24h": 3000,
+      "minCalls24h": 1000,
+      "speedReferenceMs": 1500,
+      "weights": {
+        "reliability": 0.5,
+        "speed": 0.25,
+        "cost": 0.25
+      },
+      "note": "渠道健康综合分仅用于运营选路，不是官方模型智能/智商评测：可靠性取 24h 与 7d 滚动成功率中较差的一窗，速度看 24h 平均 TTFT，成本看目标价与预测主价之比。慢渠道（TTFT 超上限或缺失）和低成功率/小样本渠道直接排除，综合分不替代预算硬门槛或官方质量认证。"
+    },
+    "note": "Budget is a hard gate. Quality becomes a second hard gate once at least minCertifiedSuppliers budget-qualified suppliers have complete official certificates and approved thresholds; activation is persistent. Until then a model stays in clearly-labelled budget-only bootstrap. Only this executor writes pools."
+  }
+}

@@ -1,0 +1,38 @@
+# Local secrets and private configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+secrets.json
+config.local.json
+**/config/local.json
+
+# Runtime state, reports and evidence (account-specific)
+**/state/
+**/reports/
+**/runs/
+**/var/
+**/.runtime/
+**/coverage/
+**/node_modules/
+**/.tmp/
+**/.cache/
+*.log
+*.jsonl
+*.gz
+*.db
+*.sqlite
+*.sqlite3
+*.tgz
+
+# Desktop/editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp

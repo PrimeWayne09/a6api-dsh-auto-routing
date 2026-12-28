@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Auto model selector",
+    "description": "Keeps “自动选择” selected in DSH while a local selector resolves a budget- and health-qualified real model at each request. The dropdown label shows the active real model, and manually picking a concrete model fixes that session.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-auto-model
+      name: dsh-auto-model
+      config: {}

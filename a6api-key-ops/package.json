@@ -1,0 +1,24 @@
+{
+  "name": "a6api-key-ops",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "A6API channel operations toolkit: market price scans, budget-first routing guard, and official lm-evaluation-harness screening",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "doctor": "node bin/a6ops.mjs doctor",
+    "refresh": "node bin/a6ops.mjs refresh",
+    "quality-plan": "node bin/a6ops.mjs quality-plan",
+    "quality-run": "node bin/a6ops.mjs quality-run",
+    "guard": "node bin/a6ops.mjs guard",
+    "bench": "node bin/a6ops.mjs bench",
+    "smoke": "node bin/a6ops.mjs smoke",
+    "status": "node bin/a6ops.mjs status",
+    "show": "node bin/a6ops.mjs show",
+    "ledger": "node bin/a6ops.mjs ledger",
+    "test": "node --test test/*.test.mjs"
+  }
+}
