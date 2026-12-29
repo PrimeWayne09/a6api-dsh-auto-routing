@@ -14,8 +14,22 @@ window.__ModuleLoader__.load({
     const AUTO_ID = 'auto';
     const STATUS_URL = '/dsh-auto-model/state';
 
+    // Pure label formatting, exported on the module for hermetic tests. The
+    // host owns failure wording; this layer only provides transport fallbacks.
+    function formatAutoModelLabel(snapshot) {
+      if (!snapshot) return '自动选择';
+      if (snapshot.ok) return snapshot.currentName ? '自动选择 · ' + snapshot.currentName : '自动选择';
+      // Never collapse a missing catalog, startup race, stale report, or
+      // invalid config into "暂无合格模型" — that phrase is reserved for
+      // the host's no-eligible state.
+      const fallback = snapshot.status === 'unreachable' ? '自动选择 · 状态服务不可达' : '自动选择 · 状态未知';
+      const serverText = typeof snapshot.text === 'string' ? snapshot.text.trim() : '';
+      return !serverText ? fallback : serverText.startsWith('自动选择') ? serverText : '自动选择 · ' + serverText;
+    }
+
     return {
       inject: ['slots'],
+      formatAutoModelLabel,
       apply(ctx) {
         function AutoModelLabel(props) {
           const model = props && props.model;
@@ -43,14 +57,14 @@ window.__ModuleLoader__.load({
           }, [isAuto]);
 
           if (!isAuto) return model ? model.name : null;
-          let text = '自动选择';
-          if (snapshot && snapshot.ok && snapshot.currentName) text = '自动选择 · ' + snapshot.currentName;
-          else if (snapshot && snapshot.ok === false) text = '自动选择 · 暂无合格模型';
+          const text = formatAutoModelLabel(snapshot);
           const real = snapshot && snapshot.ok ? snapshot.current : '';
           const status = snapshot ? snapshot.status : 'loading';
           const title = snapshot && snapshot.ok
             ? '自动选择：本轮真实模型锁定为 ' + snapshot.currentName + '（' + (snapshot.current || '') + '）'
-            : '自动选择：' + (snapshot && snapshot.reason ? snapshot.reason : '正在读取自动选模器状态');
+            : snapshot && snapshot.status === 'unreachable'
+              ? '自动选择：无法读取本地选模器状态'
+              : '自动选择：' + (snapshot && snapshot.reason ? snapshot.reason : '正在读取自动选模器状态');
           return h('span', {
             'data-auto-model': 'true',
             'data-auto-status': status,

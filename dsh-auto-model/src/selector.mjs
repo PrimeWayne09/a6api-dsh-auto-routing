@@ -28,6 +28,9 @@ export function defaultConfig(projectRoot) {
     tokenId: null,
     maxReportAgeMs: 45 * 60 * 1000,
     evaluationIntervalMs: 20 * 1000,
+    // Retry cadence while DSH's real-model catalog is not ready yet. DSH's
+    // pi-ai adapter can transiently answer [] while credentials are starting.
+    catalogRetryIntervalMs: 1000,
     challengerStreak: 3,
     challengerMargin: 1.5,
     depthBonusPerChannel: 0.5,
@@ -100,6 +103,7 @@ export function configProblems(config) {
   if (!Number.isSafeInteger(config.tokenId) || config.tokenId <= 0) problems.push('tokenId must be a positive integer identifying your pool in the report');
   if (!Number.isFinite(config.maxReportAgeMs) || config.maxReportAgeMs <= 0) problems.push('maxReportAgeMs must be > 0');
   if (!Number.isFinite(config.evaluationIntervalMs) || config.evaluationIntervalMs <= 0) problems.push('evaluationIntervalMs must be > 0');
+  if (!Number.isFinite(config.catalogRetryIntervalMs) || config.catalogRetryIntervalMs <= 0) problems.push('catalogRetryIntervalMs must be > 0');
   if (!Number.isSafeInteger(config.challengerStreak) || config.challengerStreak < 1) problems.push('challengerStreak must be an integer >= 1');
   if (!Number.isFinite(config.challengerMargin) || config.challengerMargin < 0) problems.push('challengerMargin must be >= 0');
   if (!Number.isFinite(config.depthBonusPerChannel) || config.depthBonusPerChannel < 0) problems.push('depthBonusPerChannel must be >= 0');
@@ -224,27 +228,92 @@ export function evaluateReport(report, config, now = Date.now()) {
 }
 
 /**
+ * Normalize what the host knows about DSH's real-model catalog.
+ *
+ * - null/undefined: no catalog authority was supplied (legacy unfiltered call).
+ * - Set: legacy successful snapshot; an empty set is not a ready catalog.
+ * - { status, ids, error }: a live catalog observation. Only a non-empty
+ *   `ready` snapshot may authorize routing; `loading`, `empty`, and `error`
+ *   all fail closed with distinct statuses so the label never claims that a
+ *   healthy model failed a gate when DSH simply had not published its catalog.
+ */
+function normalizeCatalog(source) {
+  if (source === null || source === undefined) return null;
+  if (source instanceof Set) {
+    const ids = new Set([...source].filter((id) => typeof id === 'string' && id.length > 0));
+    return ids.size > 0 ? { status: 'ready', ids, error: null } : { status: 'empty', ids: new Set(), error: null };
+  }
+  if (typeof source !== 'object') {
+    return { status: 'error', ids: new Set(), error: 'model catalog observation is not an object' };
+  }
+  if (source.status === 'ready') {
+    const raw = source.ids instanceof Set ? [...source.ids] : Array.isArray(source.ids) ? source.ids : [];
+    const ids = new Set(raw.filter((id) => typeof id === 'string' && id.length > 0));
+    return ids.size > 0 ? { status: 'ready', ids, error: null } : { status: 'empty', ids: new Set(), error: null };
+  }
+  if (source.status === 'loading' || source.status === 'empty') {
+    return { status: source.status, ids: new Set(), error: null };
+  }
+  if (source.status === 'error') {
+    return { status: 'error', ids: new Set(), error: String(source.error || 'unknown catalog error').slice(0, 500) };
+  }
+  return { status: 'error', ids: new Set(), error: `invalid model catalog state: ${String(source.status)}` };
+}
+
+const UNAVAILABLE_LABELS = Object.freeze({
+  starting: '正在初始化',
+  'catalog-loading': '正在读取模型目录',
+  'catalog-empty': '未发现已配置模型',
+  'catalog-unavailable': '模型目录读取失败',
+  'report-stale': '守卫报告已过期',
+  'report-invalid': '守卫报告无效',
+  'report-unavailable': '守卫报告不可用',
+  'not-configured': '配置未完成',
+  'no-eligible': '暂无合格模型',
+});
+
+/** Short, truthful label suffix for a non-routable selector state. */
+export function statusText(config, status) {
+  return `${config.displayName} · ${UNAVAILABLE_LABELS[status] || '状态未知'}`;
+}
+
+/**
  * Fold one evaluation into persistent hysteresis state. Pure: returns a new
  * state and a decision record; the caller persists/logs it.
  */
 export function decide(prevState, evaluation, config, opts = {}) {
   const nowIso = opts.nowIso || new Date().toISOString();
   const autoActive = opts.autoActive !== false;
-  const configured = opts.configured instanceof Set ? opts.configured : null;
+  const catalog = normalizeCatalog(opts.catalog ?? opts.configured);
   const baseStreak = prevState?.streak && typeof prevState.streak.model === 'string' ? { model: prevState.streak.model, count: Number(prevState.streak.count) || 0 } : { model: null, count: 0 };
   const state = {
     version: 1, current: prevState?.current || config.initialModel, streak: baseStreak,
     lastEvalAt: nowIso, lastReportAt: evaluation.generatedAt || null, status: evaluation.status || 'unknown',
   };
   const decision = (type, detail = {}) => ({ type, at: nowIso, trigger: opts.trigger || 'timer', autoActive, ...detail });
+  let decisionRecord;
   if (!evaluation.ok) {
     state.streak = { model: null, count: 0 };
     const d = decision('blocked-unavailable', { reason: evaluation.reason, status: evaluation.status });
     return { state, decision: d, view: { ok: false, status: evaluation.status, reason: evaluation.reason, current: null, currentName: null, streak: state.streak } };
   }
+  // A report can only be evaluated against a ready real-model catalog. Never
+  // confuse "DSH has not exposed its configured models yet" with "none of the
+  // models passed the routing gates", and never reuse a stale snapshot.
+  if (catalog && catalog.status !== 'ready') {
+    state.streak = { model: null, count: 0 };
+    const failure = catalog.status === 'loading'
+      ? { status: 'catalog-loading', reason: `DSH ${config.provider} model catalog is still loading; waiting for provider configuration and credentials` }
+      : catalog.status === 'empty'
+        ? { status: 'catalog-empty', reason: `DSH ${config.provider} model catalog returned no configured models; credentials may not be ready yet or the provider has no models` }
+        : { status: 'catalog-unavailable', reason: `cannot read DSH ${config.provider} model catalog: ${catalog.error}` };
+    state.status = failure.status;
+    decisionRecord = decision('blocked-unavailable', { reason: failure.reason, status: failure.status });
+    return { state, decision: decisionRecord, view: { ok: false, status: failure.status, reason: failure.reason, current: null, currentName: null, streak: state.streak } };
+  }
+  const configured = catalog ? catalog.ids : null;
   const allowed = evaluation.candidates.filter((c) => c.eligible && (!configured || configured.has(c.id)));
   const excluded = evaluation.candidates.filter((c) => c.eligible && configured && !configured.has(c.id));
-  let decisionRecord;
   if (allowed.length === 0) {
     state.streak = { model: null, count: 0 };
     state.status = excluded.length > 0 ? 'not-configured' : 'no-eligible';
@@ -328,7 +397,7 @@ export function publicView(state, config, extra = {}) {
   }
   return {
     ok: false, status: state.status || 'unknown', provider: config.provider, autoModelId: config.autoModelId, displayName: config.displayName,
-    current: null, currentName: null, text: `${config.displayName} · 暂无合格模型`, ...extra,
+    current: null, currentName: null, text: statusText(config, state.status || 'unknown'), ...extra,
   };
 }
 
@@ -346,8 +415,11 @@ export class AutoModelPlanner {
     this.now = options.now || (() => Date.now());
     this.hasAutoSession = options.hasAutoSession || (() => true);
     this.getConfiguredIds = options.getConfiguredIds || (() => null);
+    this.getCatalog = options.getCatalog || null;
     this.state = { version: 1, current: config.initialModel || null, streak: { model: null, count: 0 }, lastEvalAt: null, lastReportAt: null, status: 'starting' };
     this.lastEvaluation = null;
+    this.lastCatalog = null;
+    this.lastReason = null;
     this.recent = [];
     this.lastReportMtimeMs = null;
     this.lastLoggedSignature = null;
@@ -403,16 +475,47 @@ export class AutoModelPlanner {
     this.lastEvaluation = evaluation;
     let autoActive = false;
     try { autoActive = Boolean(this.hasAutoSession()); } catch { autoActive = false; }
-    let configured = null;
-    try { configured = this.getConfiguredIds(); } catch { configured = null; }
+    let catalogInput = null;
+    let rawCatalog = null;
+    if (typeof this.getCatalog === 'function') {
+      try {
+        rawCatalog = this.getCatalog();
+        catalogInput = normalizeCatalog(rawCatalog);
+        if (!catalogInput) catalogInput = { status: 'error', ids: new Set(), error: 'model catalog probe returned no snapshot' };
+      } catch (error) {
+        rawCatalog = null;
+        catalogInput = { status: 'error', ids: new Set(), error: `model catalog probe failed: ${error?.message || error}` };
+      }
+    } else {
+      try {
+        rawCatalog = this.getConfiguredIds();
+        catalogInput = normalizeCatalog(rawCatalog);
+      } catch (error) {
+        rawCatalog = null;
+        catalogInput = { status: 'error', ids: new Set(), error: `model catalog probe failed: ${error?.message || error}` };
+      }
+    }
+    this.lastCatalog = catalogInput ? {
+      status: catalogInput.status,
+      configuredModels: [...catalogInput.ids],
+      error: catalogInput.error,
+      ...(!(rawCatalog instanceof Set) && rawCatalog && typeof rawCatalog === 'object' && rawCatalog.updatedAt ? { updatedAt: rawCatalog.updatedAt } : {}),
+      ...(!(rawCatalog instanceof Set) && rawCatalog && typeof rawCatalog === 'object' && Number.isFinite(rawCatalog.attempts) ? { attempts: rawCatalog.attempts } : {}),
+    } : null;
     const advanceChallenger = options.advanceChallenger ?? (trigger !== 'request');
-    const { state, decision, view } = decide(this.state, evaluation, this.config, { nowIso: new Date(now).toISOString(), trigger, autoActive, advanceChallenger, configured: configured instanceof Set ? configured : null });
+    const { state, decision, view } = decide(this.state, evaluation, this.config, { nowIso: new Date(now).toISOString(), trigger, autoActive, advanceChallenger, catalog: catalogInput });
     this.state = state;
+    this.lastReason = view.reason || null;
+    // null means a legacy caller supplied no catalog authority at all (unfiltered).
+    const configured = catalogInput === null ? null : catalogInput.status === 'ready' ? catalogInput.ids : new Set();
     const record = {
       ts: new Date(now).toISOString(), trigger, autoActive, decision,
       reportAt: evaluation.generatedAt || null, reportStatus: evaluation.status, reportReason: evaluation.reason || null,
       eligible: evaluation.candidates.filter((c) => c.eligible && (!configured || configured.has(c.id))).map((c) => ({ id: c.id, score: c.score, bestChannelId: c.bestChannelId, qualifiedChannels: c.qualifiedChannels, bestChannelScore: c.bestChannelScore, depthBonus: c.depthBonus })),
-      blocked: evaluation.candidates.filter((c) => !c.eligible || (configured && !configured.has(c.id))).map((c) => ({ id: c.id, reasons: c.reasons })),
+      blocked: evaluation.candidates.filter((c) => !c.eligible || (configured && !configured.has(c.id))).map((c) => ({
+        id: c.id,
+        reasons: !c.eligible ? c.reasons : catalogInput?.status === 'ready' ? [`not configured in DSH ${this.config.provider} catalog`] : [`DSH ${this.config.provider} model catalog not ready (${catalogInput?.status || 'unknown'})`],
+      })),
       current: state.current, streak: state.streak,
     };
     this.recent.push({ ts: record.ts, trigger, autoActive, decision: decision.type, detail: decision.detail || decision.reason || null, current: state.current, streak: state.streak, eligible: record.eligible, delta: decision.delta ?? null, from: decision.from ?? null, to: decision.to ?? null });
@@ -430,9 +533,11 @@ export class AutoModelPlanner {
     const extra = this.lastEvaluation ? {
       evaluatedAt: this.lastEvaluation.evaluatedAt || this.state.lastEvalAt, reportAt: this.lastEvaluation.generatedAt || this.state.lastReportAt,
       reportAgeMs: this.lastEvaluation.ageMs ?? null, streak: this.state.streak,
+      reason: this.lastReason || this.lastEvaluation.reason || null,
+      catalog: this.lastCatalog,
       candidates: (this.lastEvaluation.candidates || []).map((c) => ({ id: c.id, name: c.name, eligible: c.eligible, score: c.score, bestChannelId: c.bestChannelId ?? null, qualifiedChannels: c.qualifiedChannels ?? 0, reasons: c.reasons })),
       recent: this.recent.slice(-6),
-    } : { evaluatedAt: this.state.lastEvalAt, reportAt: this.state.lastReportAt, streak: this.state.streak, candidates: [], recent: this.recent.slice(-6) };
+    } : { evaluatedAt: this.state.lastEvalAt, reportAt: this.state.lastReportAt, streak: this.state.streak, reason: this.lastReason, catalog: this.lastCatalog, candidates: [], recent: this.recent.slice(-6) };
     return publicView(this.state, this.config, extra);
   }
 
@@ -449,9 +554,10 @@ export class AutoModelPlanner {
     if (changed) this.evaluate('request', { advanceChallenger: false });
     const view = this.publicView();
     if (!view.ok) {
-      const error = new Error(`dsh-auto-model: 自动选择暂无合格模型（${view.status}: ${this.lastEvaluation?.reason || this.state.status}）；已拒绝回退到未通过门槛的模型`);
+      const detail = this.lastReason || this.lastEvaluation?.reason || this.state.status;
+      const error = new Error(`dsh-auto-model: ${view.text}（${view.status}: ${detail}）；已拒绝回退到未通过门槛或未确认已配置的模型`);
       error.code = 'AUTO_MODEL_NO_ELIGIBLE_MODEL';
-      appendJsonl(this.config.logPath, { ts: new Date(this.now()).toISOString(), event: 'request-blocked', sessionId, reason: view.status, detail: this.lastEvaluation?.reason || null });
+      appendJsonl(this.config.logPath, { ts: new Date(this.now()).toISOString(), event: 'request-blocked', sessionId, reason: view.status, detail: this.lastReason || null, text: view.text });
       throw error;
     }
     const effort = this.config.defaultEffort;

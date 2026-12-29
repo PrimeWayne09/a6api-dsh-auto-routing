@@ -40,23 +40,90 @@ export async function apply(ctx, rawConfig = {}) {
   const origPrepareCall = llm.prepareCall;
   const origStream = llm.stream;
 
-  // Real configured models from the live DSH catalog. If this fails, no real
-  // model is considered configured and auto mode fails closed.
-  let realConfigured = new Set();
-  try {
-    const listed = await origListModels.call(llm, provider);
-    realConfigured = new Set((listed || []).map((m) => m.id).filter((id) => id !== AUTO_ID));
-  } catch (error) {
-    log({ event: 'catalog-read-failed', message: String(error?.message || error) });
-  }
-
+  let stopped = false;
   let baseInfo = null;
-  try {
-    const seed = realConfigured.has(config.initialModel) ? config.initialModel : [...realConfigured][0];
-    if (seed) baseInfo = await origResolveModelInfo.call(llm, provider, seed);
-  } catch (error) {
-    log({ event: 'base-info-read-failed', message: String(error?.message || error) });
-  }
+  let baseInfoModel = null;
+  // Live DSH catalog observation. Only a fresh, non-empty `ready` snapshot may
+  // authorize routing. DSH's pi-ai adapter returns [] while a named credential
+  // is temporarily unavailable during startup, so an empty answer is a
+  // retryable "not ready" state — never a permanent "no configured models".
+  const catalog = { status: 'loading', ids: new Set(), error: null, attempts: 0, updatedAt: null, lastAttemptAt: null, lastSuccessAt: null };
+  let refreshPromise = null;
+  const catalogView = () => ({
+    status: catalog.status, ids: new Set(catalog.ids), error: catalog.error, attempts: catalog.attempts,
+    updatedAt: catalog.updatedAt, lastAttemptAt: catalog.lastAttemptAt, lastSuccessAt: catalog.lastSuccessAt,
+  });
+  const catalogSignature = () => JSON.stringify([catalog.status, [...catalog.ids].sort(), catalog.error || '']);
+
+  const refreshBaseInfo = async (ids) => {
+    if (!baseInfoModel || !ids.has(baseInfoModel)) {
+      const seed = ids.has(config.initialModel) ? config.initialModel : [...ids][0];
+      if (!seed) return;
+      try {
+        const info = await origResolveModelInfo.call(llm, provider, seed);
+        if (!stopped) { baseInfo = info; baseInfoModel = seed; }
+      } catch (error) {
+        log({ event: 'base-info-read-failed', model: seed, message: String(error?.message || error) });
+      }
+    }
+  };
+
+  const refreshCatalog = (trigger = 'timer') => {
+    if (stopped) return Promise.resolve({ changed: false, previousStatus: catalog.status, status: catalog.status, ids: new Set(catalog.ids), error: catalog.error });
+    if (refreshPromise) return refreshPromise;
+    refreshPromise = (async () => {
+      const previousSignature = catalogSignature();
+      const previousStatus = catalog.status;
+      catalog.attempts += 1;
+      const attempt = catalog.attempts;
+      catalog.lastAttemptAt = ts();
+      try {
+        const listed = await origListModels.call(llm, provider);
+        if (stopped) return { changed: false, previousStatus, status: catalog.status, ids: new Set(catalog.ids), error: catalog.error };
+        if (!Array.isArray(listed)) throw new TypeError(`DSH listModels(${provider}) returned a non-array catalog`);
+        const ids = new Set();
+        for (const model of listed) {
+          const id = model?.id;
+          if (typeof id === 'string' && id.length > 0 && id !== AUTO_ID) ids.add(id);
+        }
+        const stamp = ts();
+        catalog.status = ids.size > 0 ? 'ready' : 'empty';
+        catalog.ids = ids;
+        catalog.error = null;
+        catalog.updatedAt = stamp;
+        catalog.lastSuccessAt = stamp;
+        catalog.lastAttemptAt = stamp;
+        await refreshBaseInfo(ids);
+      } catch (error) {
+        if (stopped) return { changed: false, previousStatus, status: catalog.status, ids: new Set(catalog.ids), error: catalog.error };
+        catalog.status = 'error';
+        catalog.ids = new Set();
+        catalog.error = String(error?.message ?? error ?? 'unknown error').slice(0, 500);
+        catalog.updatedAt = ts();
+        catalog.lastAttemptAt = ts();
+      }
+      if (stopped) return { changed: false, previousStatus, status: catalog.status, ids: new Set(catalog.ids), error: catalog.error };
+      const changed = catalogSignature() !== previousSignature;
+      if (changed) {
+        if (catalog.status === 'ready') {
+          log({ event: 'catalog-refreshed', trigger, status: 'ready', previousStatus, attempt, configuredRealModels: [...catalog.ids] });
+        } else if (catalog.status === 'empty') {
+          log({
+            event: 'catalog-empty', trigger, status: 'empty', previousStatus, attempt, configuredRealModels: [],
+            message: 'DSH provider catalog returned no real models; credentials may still be starting or no models are configured',
+          });
+        } else {
+          log({ event: 'catalog-read-failed', trigger, status: 'error', previousStatus, attempt, message: catalog.error });
+        }
+      }
+      return { changed, previousStatus, status: catalog.status, ids: new Set(catalog.ids), error: catalog.error };
+    })().finally(() => { refreshPromise = null; });
+    return refreshPromise;
+  };
+
+  // First observation happens before wrappers/planner are installed. Failure
+  // or an empty answer is recorded as state and retried by the catalog timer.
+  await refreshCatalog('startup');
   const autoDescription = '自动选择：按 A6 预算、成功率、速度硬门槛从已配置的健康模型中动态挑选真实模型';
 
   const agentOriginals = new Map();
@@ -71,19 +138,19 @@ export async function apply(ctx, rawConfig = {}) {
       }
       return false;
     },
-    getConfiguredIds: () => realConfigured,
+    getCatalog: () => catalogView(),
   });
-  log({ event: 'plugin-activating', provider, autoModelId: AUTO_ID, initialModel: planner.state.current, configuredRealModels: [...realConfigured], reportPath: config.reportPath, intervalMs: config.evaluationIntervalMs, challengerStreak: config.challengerStreak, challengerMargin: config.challengerMargin, configProblems: configProblems(config) });
+  log({ event: 'plugin-activating', provider, autoModelId: AUTO_ID, initialModel: planner.state.current, configuredRealModels: [...catalog.ids], catalogStatus: catalog.status, catalogAttempts: catalog.attempts, reportPath: config.reportPath, intervalMs: config.evaluationIntervalMs, catalogRetryIntervalMs: config.catalogRetryIntervalMs, challengerStreak: config.challengerStreak, challengerMargin: config.challengerMargin, configProblems: configProblems(config) });
 
   // ---- catalog alias: native DSH dropdown / session validation see auto ----
-  llm.listModels = async function listModelsWithAuto(p) {
+  const listModelsWithAuto = async function listModelsWithAuto(p) {
     const models = await origListModels.call(this, p);
     if (p !== provider) return models;
     if ((models || []).some((m) => m.id === AUTO_ID)) return models;
     const autoEntry = { provider, id: AUTO_ID, name: config.displayName, description: autoDescription, inputModalities: [...(baseInfo?.inputModalities || ['text', 'image'])] };
     return [autoEntry, ...models];
   };
-  llm.resolveModelInfo = async function resolveModelInfoWithAuto(p, model, signal) {
+  const resolveModelInfoWithAuto = async function resolveModelInfoWithAuto(p, model, signal) {
     if (p === provider && model === AUTO_ID) {
       return {
         provider, id: AUTO_ID, name: config.displayName, description: autoDescription,
@@ -97,11 +164,13 @@ export async function apply(ctx, rawConfig = {}) {
     }
     return origResolveModelInfo.call(this, p, model, signal);
   };
+  llm.listModels = listModelsWithAuto;
+  llm.resolveModelInfo = resolveModelInfoWithAuto;
   const aliasControl = (cfg) => {
     const real = planner.state.current || config.initialModel;
     return { ...cfg, model: real, reasoningEffort: cfg.reasoningEffort ?? config.defaultEffort };
   };
-  llm.resolveCallConfig = async function resolveCallConfigWithAuto(cfg, signal) {
+  const resolveCallConfigWithAuto = async function resolveCallConfigWithAuto(cfg, signal) {
     if (cfg?.provider === provider && cfg.model === AUTO_ID) {
       try {
         const real = await this.resolveCallConfig(aliasControl(cfg), signal);
@@ -113,9 +182,10 @@ export async function apply(ctx, rawConfig = {}) {
     }
     return origResolveCallConfig.call(this, cfg, signal);
   };
+  llm.resolveCallConfig = resolveCallConfigWithAuto;
   // Direct auxiliary callers that bypass an Agent still receive the current
   // gate-qualified real model; main steps lock earlier in agent.model.current.
-  llm.prepareCall = async function prepareCallWithAuto(cfg, signal, configure) {
+  const prepareCallWithAuto = async function prepareCallWithAuto(cfg, signal, configure) {
     if (cfg?.provider === provider && cfg.model === AUTO_ID) {
       const locked = planner.resolveForRequest('auxiliary');
       const effort = cfg.reasoningEffort ?? locked.reasoningEffort;
@@ -124,7 +194,8 @@ export async function apply(ctx, rawConfig = {}) {
     }
     return origPrepareCall.call(this, cfg, signal, configure);
   };
-  llm.stream = function streamWithAuto(options) {
+  llm.prepareCall = prepareCallWithAuto;
+  const streamWithAuto = function streamWithAuto(options) {
     if (options?.provider === provider && options.model === AUTO_ID) {
       const locked = planner.resolveForRequest('auxiliary-stream');
       const effort = options.reasoningEffort ?? locked.reasoningEffort;
@@ -133,6 +204,7 @@ export async function apply(ctx, rawConfig = {}) {
     }
     return origStream.call(this, options);
   };
+  llm.stream = streamWithAuto;
 
   // ---- per-Agent alias resolution: the real route is locked at pre-step ----
   const restoreAgent = (agent) => {
@@ -201,23 +273,58 @@ export async function apply(ctx, rawConfig = {}) {
     },
   });
 
-  // ---- periodic evaluation + startup evaluation ----
-  let stopped = false;
-  const tick = (trigger) => {
+  // ---- catalog refresh, periodic evaluation, startup evaluation ----
+  const tick = (trigger, options = {}) => {
     if (stopped) return null;
-    try { return planner.evaluate(trigger); }
+    try { return planner.evaluate(trigger, options); }
     catch (error) { log({ event: 'evaluation-error', message: String(error?.stack || error) }); return null; }
   };
+  let evaluationInFlight = null;
+  // Serialize refresh+evaluate work. Periodic ticks advance challenger
+  // evidence; retry/event-triggered recovery evaluations explicitly do not.
+  const refreshThenEvaluate = (trigger, { advanceChallenger = false, onlyIfChanged = false } = {}) => {
+    if (stopped) return Promise.resolve(null);
+    if (evaluationInFlight) return evaluationInFlight;
+    evaluationInFlight = (async () => {
+      let result = null;
+      try { result = await refreshCatalog(trigger); }
+      catch (error) { log({ event: 'catalog-refresh-error', trigger, message: String(error?.stack || error) }); }
+      if (stopped) return null;
+      if (onlyIfChanged && !result?.changed) return null;
+      return tick(trigger, { advanceChallenger });
+    })().finally(() => { evaluationInFlight = null; });
+    return evaluationInFlight;
+  };
+
   tick('startup');
-  const timer = setInterval(() => tick('timer'), Math.max(5000, Number(config.evaluationIntervalMs) || 20000));
+  const timer = setInterval(() => { void refreshThenEvaluate('timer', { advanceChallenger: true }); }, Math.max(5000, Number(config.evaluationIntervalMs) || 20000));
   timer.unref?.();
+  // While the catalog is not ready, retry quickly so a startup credential race
+  // or a later key/config change recovers without waiting for a full
+  // evaluation interval (and without advancing challenger evidence).
+  const catalogTimer = setInterval(() => {
+    if (!stopped && catalog.status !== 'ready') void refreshThenEvaluate('catalog-retry', { advanceChallenger: false, onlyIfChanged: true });
+  }, Math.max(10, Number(config.catalogRetryIntervalMs) || 1000));
+  catalogTimer.unref?.();
+
+  // DSH notifies credential edits and some catalog changes; pi-ai does not emit
+  // a models-updated event by itself, which is why the retry/periodic timers
+  // remain the source of truth. Hints only trigger an earlier refresh.
+  const onCatalogHint = () => { void refreshThenEvaluate('catalog-event', { advanceChallenger: false, onlyIfChanged: true }); };
+  const offModelsUpdated = ctx.on('llm/models-updated', (changedProvider) => { if (changedProvider === provider) onCatalogHint(); });
+  const offAdaptersUpdated = ctx.on('llm/adapters-updated', () => { onCatalogHint(); });
+  const offCredentialRef = ctx.on('credentials/reference-updated', () => { onCatalogHint(); });
+  const offCredentialRecord = ctx.on('credentials/record-updated', () => { onCatalogHint(); });
   try { ctx.emit('llm/models-updated', provider); } catch (error) { log({ event: 'models-updated-emit-failed', message: String(error?.message || error) }); }
 
   // ---- orderly teardown / HMR ----
   ctx.effect(() => () => {
     stopped = true;
     clearInterval(timer);
-    try { offCreated?.(); offDisposed?.(); offPreStep?.(); } catch {}
+    clearInterval(catalogTimer);
+    for (const off of [offCreated, offDisposed, offPreStep, offModelsUpdated, offAdaptersUpdated, offCredentialRef, offCredentialRecord]) {
+      try { if (typeof off === 'function') off(); } catch {}
+    }
     try { if (typeof route === 'function') route(); } catch {}
     restoreAgentAll();
     if (llm.listModels === listModelsWithAuto) llm.listModels = origListModels;
@@ -228,7 +335,7 @@ export async function apply(ctx, rawConfig = {}) {
     log({ event: 'plugin-disposed' });
   }, 'dsh-auto-model: dispose selector timer, route and runtime patches');
 
-  log({ event: 'plugin-active', current: planner.state.current, currentName: displayNameOf(config, planner.state.current), status: planner.state.status });
+  log({ event: 'plugin-active', current: planner.state.current, currentName: displayNameOf(config, planner.state.current), status: planner.state.status, catalogStatus: catalog.status, configuredRealModels: [...catalog.ids] });
 }
 
 export default { name, inject, apply };

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { mergeConfig, loadConfig, configProblems, evaluateReport, decide, AutoModelPlanner, displayNameOf } from '../src/selector.mjs';
+import { mergeConfig, loadConfig, configProblems, evaluateReport, decide, publicView, AutoModelPlanner, displayNameOf } from '../src/selector.mjs';
 
 const quality = { minSuccess24hRaw: 9800, minSuccess7dRaw: 9700, maxAvgTtftMs24h: 3000, minCalls24h: 1000, speedReferenceMs: 1500, weights: { reliability: 0.5, speed: 0.25, cost: 0.25 } };
 const cfg = mergeConfig(os.tmpdir(), { reportPath: path.join(os.tmpdir(), 'routing-guard-latest.json'), tokenId: 424242 });
@@ -159,7 +159,13 @@ test('planner persists streak across restart, logs request routes, and fails clo
     const saved = JSON.parse(fs.readFileSync(config.statePath, 'utf8')); assert.equal(saved.current, 'deepseek-v4.1-flash-1017');
     // stale report: blocked
     clock += config.maxReportAgeMs + 60000; view = planner.evaluate('timer'); assert.equal(view.ok, false); assert.equal(view.status, 'report-stale'); assert.equal(view.current, null);
-    assert.throws(() => planner.resolveForRequest('session-test'), /AUTO_MODEL_NO_ELIGIBLE|暂无合格模型/);
+    assert.throws(() => planner.resolveForRequest('session-test'), (error) => {
+      assert.equal(error.code, 'AUTO_MODEL_NO_ELIGIBLE_MODEL');
+      assert.match(error.message, /守卫报告已过期/);
+      assert.match(error.message, /report-stale/);
+      assert.doesNotMatch(error.message, /暂无合格模型/);
+      return true;
+    });
     // newer report: recovers and fails over if needed
     clock = now; const fresh = makeReport({ plain: [] }); fresh.generatedAt = new Date(clock).toISOString(); fs.writeFileSync(reportPath, JSON.stringify(fresh));
     view = planner.evaluate('timer'); assert.equal(view.ok, true); assert.equal(view.current, 'deepseek-v4.1-flash-1017');
@@ -178,7 +184,12 @@ test('public defaults contain no deployment path/token and fail closed until con
     assert.equal(planner.state.status, 'not-configured');
     const view = planner.evaluate('startup');
     assert.equal(view.ok, false); assert.equal(view.current, null); assert.equal(view.status, 'not-configured');
-    assert.throws(() => planner.lockForAlias('s'), /AUTO_MODEL_NO_ELIGIBLE_MODEL|暂无合格模型/);
+    assert.throws(() => planner.lockForAlias('s'), (error) => {
+      assert.equal(error.code, 'AUTO_MODEL_NO_ELIGIBLE_MODEL');
+      assert.match(error.message, /配置未完成/);
+      assert.match(error.message, /reportPath is required/);
+      return true;
+    });
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -199,5 +210,163 @@ test('loadConfig precedence: defaults < ignored local JSON < explicit overrides;
     assert.ok(configProblems(broken).some((p) => p.includes('cannot load local config')));
     const none = new AutoModelPlanner(broken, { now: () => now, getConfiguredIds: () => new Set(['x']) }).evaluate('startup');
     assert.equal(none.ok, false); assert.equal(none.current, null);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('catalog loading/empty/error states fail closed with distinct labels and recover to the same real model', () => {
+  const ev = evaluateReport(makeReport(), cfg, now);
+  const readyIds = new Set(cfg.models.map((m) => m.id));
+  const saved = { current: 'deepseek-v4.1-flash-1017', streak: { model: null, count: 0 } };
+  const cases = [
+    [{ status: 'loading', ids: new Set() }, 'catalog-loading', '自动选择 · 正在读取模型目录', /still loading/],
+    [{ status: 'empty', ids: new Set() }, 'catalog-empty', '自动选择 · 未发现已配置模型', /returned no configured models.*credentials may not be ready/],
+    [{ status: 'error', ids: new Set(), error: 'credential backend offline' }, 'catalog-unavailable', '自动选择 · 模型目录读取失败', /credential backend offline/],
+  ];
+  const labelOf = (result) => publicView(result.state, cfg, result.view).text;
+  for (const [catalog, status, text, reason] of cases) {
+    const r = decide(saved, ev, cfg, { nowIso: reportAt, autoActive: true, catalog });
+    assert.equal(r.view.ok, false, status);
+    assert.equal(r.view.status, status);
+    assert.equal(r.state.status, status);
+    assert.equal(r.view.current, null);
+    assert.equal(r.view.currentName, null);
+    assert.equal(labelOf(r), text);
+    assert.match(r.view.reason, reason);
+    assert.doesNotMatch(r.view.reason, /暂无合格|passes budget/);
+    assert.equal(r.decision.type, 'blocked-unavailable');
+    assert.equal(r.decision.status, status);
+    assert.deepEqual(r.state.streak, { model: null, count: 0 });
+    // The saved model is not lost: once DSH publishes its real catalog again,
+    // the same still-qualified current model becomes routable without failover.
+    const back = decide(r.state, ev, cfg, { nowIso: reportAt, autoActive: true, catalog: { status: 'ready', ids: readyIds } });
+    assert.equal(back.view.ok, true);
+    assert.equal(back.view.status, 'eligible');
+    assert.equal(back.view.current, 'deepseek-v4.1-flash-1017');
+    assert.equal(labelOf(back), '自动选择 · DeepSeek v4.1 Flash 1017');
+    assert.equal(back.decision.type, 'hold-current');
+  }
+  // Malformed observations are catalog failures, never an unfiltered allow.
+  for (const catalog of [{ status: 'ready', ids: [] }, { status: 'ready' }, { status: 'mystery' }, {}]) {
+    const r = decide(saved, ev, cfg, { nowIso: reportAt, autoActive: true, catalog });
+    assert.equal(r.view.ok, false);
+    assert.ok(['catalog-empty', 'catalog-unavailable'].includes(r.view.status), JSON.stringify(catalog));
+    assert.equal(r.view.current, null);
+  }
+  // A legacy empty Set also means "not ready", not "everything is allowed".
+  let r = decide(saved, ev, cfg, { nowIso: reportAt, configured: new Set() });
+  assert.equal(r.view.status, 'catalog-empty');
+  assert.equal(labelOf(r), '自动选择 · 未发现已配置模型');
+  // A non-empty ready catalog that simply lacks every eligible model is the
+  // only case that legitimately keeps status not-configured.
+  r = decide(saved, ev, cfg, { nowIso: reportAt, catalog: { status: 'ready', ids: new Set(['some-other-model']) } });
+  assert.equal(r.view.status, 'not-configured');
+  assert.equal(labelOf(r), '自动选择 · 配置未完成');
+  assert.match(r.view.reason, /not configured in DSH/);
+});
+
+test('planner exposes catalog diagnostics and never emits the misleading no-eligible text for an empty catalog', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-auto-model-catalog-'));
+  try {
+    const reportPath = path.join(dir, 'routing-guard-latest.json');
+    fs.writeFileSync(reportPath, JSON.stringify(makeReport()));
+    const config = mergeConfig(dir, { reportPath, tokenId: 424242, initialModel: 'deepseek-v4.1-flash-1017', statePath: path.join(dir, 'var', 'state.json'), logPath: path.join(dir, 'var', 'log.jsonl') });
+    let clock = now;
+    let observed = { status: 'empty', ids: new Set(), error: null, attempts: 1, updatedAt: new Date(clock).toISOString() };
+    const planner = new AutoModelPlanner(config, { now: () => clock, hasAutoSession: () => false, getCatalog: () => observed });
+
+    let view = planner.evaluate('startup');
+    assert.equal(view.ok, false);
+    assert.equal(view.status, 'catalog-empty');
+    assert.equal(view.text, '自动选择 · 未发现已配置模型');
+    assert.match(view.reason, /credentials may not be ready/);
+    assert.equal(view.current, null);
+    assert.equal(view.catalog.status, 'empty');
+    assert.deepEqual(view.catalog.configuredModels, []);
+    assert.equal(view.recent.at(-1).decision, 'blocked-unavailable');
+    assert.match(view.recent.at(-1).detail, /catalog returned no configured models/);
+    assert.equal(planner.state.current, 'deepseek-v4.1-flash-1017');
+    assert.throws(() => planner.lockForAlias('session-catalog'), (error) => {
+      assert.equal(error.code, 'AUTO_MODEL_NO_ELIGIBLE_MODEL');
+      assert.match(error.message, /未发现已配置模型/);
+      assert.match(error.message, /catalog-empty/);
+      assert.doesNotMatch(error.message, /暂无合格模型/);
+      return true;
+    });
+    let lines = fs.readFileSync(config.logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const blocked = lines.filter((l) => l.event === 'request-blocked').at(-1);
+    assert.equal(blocked.reason, 'catalog-empty');
+    assert.match(blocked.detail, /credentials may not be ready/);
+    assert.equal(blocked.text, '自动选择 · 未发现已配置模型');
+
+    // Credentials become ready: the same planner instance recovers on its
+    // next evaluation and exposes why it had been blocked.
+    clock += 1000;
+    observed = { status: 'ready', ids: new Set(['deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash']), error: null, attempts: 2, updatedAt: new Date(clock).toISOString(), lastAttemptAt: new Date(clock).toISOString() };
+    view = planner.evaluate('catalog-retry', { advanceChallenger: false });
+    assert.equal(view.ok, true);
+    assert.equal(view.status, 'eligible');
+    assert.equal(view.current, 'deepseek-v4.1-flash-1017');
+    assert.equal(view.text, '自动选择 · DeepSeek v4.1 Flash 1017');
+    assert.equal(view.reason, null);
+    assert.equal(view.catalog.status, 'ready');
+    assert.deepEqual(view.catalog.configuredModels, ['deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash']);
+    assert.equal(view.catalog.attempts, 2);
+    assert.equal(planner.resolveForRequest('session-catalog').model, 'deepseek-v4.1-flash-1017');
+
+    // Losing the catalog later blocks again, with a catalog-specific reason.
+    clock += 1000;
+    observed = { status: 'error', ids: new Set(), error: 'credential store unavailable', attempts: 3 };
+    view = planner.evaluate('timer');
+    assert.equal(view.ok, false);
+    assert.equal(view.status, 'catalog-unavailable');
+    assert.equal(view.text, '自动选择 · 模型目录读取失败');
+    assert.match(view.reason, /credential store unavailable/);
+    assert.equal(view.catalog.status, 'error');
+    assert.throws(() => planner.lockForAlias('session-catalog'), /模型目录读取失败.*credential store unavailable/);
+
+    // A throwing probe fails closed as well; it is not treated as unfiltered.
+    const broken = new AutoModelPlanner(config, { now: () => clock, getCatalog: () => { throw new Error('probe exploded'); } });
+    view = broken.evaluate('timer');
+    assert.equal(view.ok, false);
+    assert.equal(view.status, 'catalog-unavailable');
+    assert.match(view.reason, /probe exploded/);
+    assert.equal(view.current, null);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('catalog-retry recovery restores eligibility without advancing challenger evidence; the next periodic tick does', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-auto-model-retry-streak-'));
+  try {
+    const reportPath = path.join(dir, 'routing-guard-latest.json');
+    fs.writeFileSync(reportPath, JSON.stringify(makeReport()));
+    const config = mergeConfig(dir, { reportPath, tokenId: 424242, statePath: path.join(dir, 'var', 'state.json'), logPath: path.join(dir, 'var', 'log.jsonl') });
+    let clock = now;
+    const ready = { status: 'ready', ids: new Set(['deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash']), error: null, attempts: 1 };
+    let observed = ready;
+    const planner = new AutoModelPlanner(config, { now: () => clock, hasAutoSession: () => true, getCatalog: () => observed });
+    let view = planner.evaluate('startup');
+    assert.equal(view.ok, true);
+    assert.equal(view.current, 'deepseek-v4.1-flash');
+    assert.deepEqual(view.streak, { model: 'deepseek-v4.1-flash-1017', count: 1 });
+
+    clock += 1000;
+    observed = { status: 'empty', ids: new Set(), error: null, attempts: 2 };
+    view = planner.evaluate('timer');
+    assert.equal(view.status, 'catalog-empty');
+    assert.deepEqual(view.streak, { model: null, count: 0 }, 'losing the catalog clears in-progress challenger evidence');
+
+    clock += 1000;
+    observed = { ...ready, attempts: 3 };
+    view = planner.evaluate('catalog-retry', { advanceChallenger: false });
+    assert.equal(view.ok, true);
+    assert.equal(view.current, 'deepseek-v4.1-flash');
+    assert.equal(view.recent.at(-1).decision, 'hold-challenger-pending');
+    assert.deepEqual(view.streak, { model: null, count: 0 }, 'timer recovery alone must not count as challenger evidence');
+
+    clock += 20000;
+    view = planner.evaluate('timer', { advanceChallenger: true });
+    assert.equal(view.ok, true);
+    assert.equal(view.current, 'deepseek-v4.1-flash');
+    assert.deepEqual(view.streak, { model: 'deepseek-v4.1-flash-1017', count: 1 }, 'only the normal periodic tick advances the streak');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

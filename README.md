@@ -44,6 +44,7 @@ The DSH plugin reads the guard's latest report **without modifying A6 routes, pi
 - It inserts one virtual catalog entry, `a6api/auto` (**自动选择**), into the native DSH model catalog. The session log keeps that virtual selection; the native control stays checked on 自动选择.
 - At each request's pre-step, the per-agent selector locks a real, configured model that has at least one channel passing every hard gate. DSH's `request/header`, dispatched model, and assistant message record that real model, so an in-flight step cannot switch models midway.
 - The composer label renders `自动选择 · <current real model name>` from the plugin's local read-only state endpoint. A concrete real model renders its native name.
+- The plugin continuously re-reads DSH's real-model catalog instead of freezing its startup snapshot. If DSH temporarily returns an empty catalog while credentials are still starting, automatic routing pauses and the label says `未发现已配置模型`; a short retry recovers without a restart. Only a fresh, non-empty catalog can authorize routing.
 - Clicking a real model uses DSH's native per-session selection and pins that **session's model choice** to it. Clicking 自动选择 resumes dynamic resolution. This is unrelated to a merchant/channel pin on A6.
 - When the current model drops below a gate, the selector fails over immediately to the best qualified configured candidate. A challenger must lead by the configured margin for several consecutive periodic evaluations before replacing a still-qualified current model. With no qualified model, a stale report, or invalid configuration, automatic requests fail closed instead of silently falling back.
 
@@ -99,7 +100,7 @@ npm test        # from repository root: runs both components' tests
 npm run check   # syntax checks for the DSH plugin + A6API ops
 ```
 
-`a6api-key-ops` tests use local mock HTTP servers and temp directories. The optional real lm-eval runtime test is skipped automatically when `.runtime/` is not installed. The DSH plugin tests use synthetic guard reports and temp state. GitHub Actions runs the same checks on Linux with Node.js 20/22/24 without any API credentials.
+`a6api-key-ops` tests use local mock HTTP servers and temp directories. The optional real lm-eval runtime test is skipped automatically when `.runtime/` is not installed. The DSH plugin tests use synthetic guard reports, a fake DSH host/catalog, and temp state; they cover empty-to-ready startup recovery, later catalog loss/recovery, truthful label statuses, and hook restoration. GitHub Actions runs the same checks on Linux with Node.js 20/22/24 without any API credentials.
 
 ## License
 
